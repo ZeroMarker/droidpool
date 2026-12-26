@@ -1,0 +1,57 @@
+name: Build PR939 camera redroid image
+
+# 编 remote-android/redroid-doc PR #939 的 webrtc/camera-hal 层（NDK 小编译，
+# 无需 AOSP 树），产物为带相机的 redroid arm64 镜像，直接推 GHCR。
+on:
+  workflow_dispatch:
+    inputs:
+      redroid_image:
+        description: "Base redroid image"
+        required: true
+        default: "redroid/redroid:15.0.0_64only-latest"
+      camera_metadata_lib:
+        description: "libcamera_metadata.so path in base image"
+        required: true
+        default: "/system/apex/com.android.vndk.current/lib64/libcamera_metadata.so"
+      image_tag:
+        description: "GHCR image tag suffix"
+        required: true
+        default: "redroid15-camera"
+
+permissions:
+  contents: read
+  packages: write
+
+jobs:
+  build-camera-image:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@v3
+
+      - name: Set up buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GHCR
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push camera image
+        uses: docker/build-push-action@v6
+        with:
+          context: device/pr939-camera-hal
+          file: device/pr939-camera-hal/Dockerfile
+          platforms: linux/arm64
+          push: true
+          tags: ghcr.io/zeromarker/droidpool:${{ inputs.image_tag }}
+          build-args: |
+            REDROID_IMAGE=${{ inputs.redroid_image }}
+            CAMERA_METADATA_LIB=${{ inputs.camera_metadata_lib }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
