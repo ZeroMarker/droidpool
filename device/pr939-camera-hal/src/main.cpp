@@ -74,7 +74,7 @@ int AHardwareBuffer_createFromHandle(const AHardwareBuffer_Desc*, const native_h
 
 namespace {
 
-constexpr int kWidth = 1280, kHeight = 720;  // Socket frame and largest stream size.
+constexpr int kWidth = 720, kHeight = 1280;  // Socket frame (portrait) and largest native stream size.
 constexpr int kFrameBytes = kWidth * kHeight * 3 / 2;
 constexpr int kFormatBlob = 0x21, kFormatImpl = 0x22, kFormatYuv = 0x23;
 constexpr int kJpegMaxSize = 3 * 1024 * 1024;
@@ -82,8 +82,8 @@ constexpr int64_t kFrameNs = 33333333;
 constexpr char kSocket[] = "/ipc/camera.sock";
 // Includes the sizes the default camcorder profiles ask for: redroid has no
 // media_profiles.xml, so MediaRecorder falls back to QCIF and CIF.
-const std::vector<std::pair<int, int>> kSizes = {{1280, 720}, {640, 480}, {352, 288},
-                                                 {320, 240}, {176, 144}};
+const std::vector<std::pair<int, int>> kSizes = {{720, 1280}, {1080, 1920}, {480, 854},
+                                                 {640, 480}, {352, 288}, {320, 240}, {176, 144}};
 
 ScopedAStatus Err(Status s) { return ScopedAStatus::fromServiceSpecificError(static_cast<int>(s)); }
 
@@ -212,9 +212,9 @@ std::vector<uint8_t> Characteristics() {
   m.I32(ANDROID_SENSOR_INFO_ACTIVE_ARRAY_SIZE, {0, 0, kWidth, kHeight});
   m.I32(ANDROID_SENSOR_INFO_PIXEL_ARRAY_SIZE, {kWidth, kHeight});
   m.I32(ANDROID_SENSOR_INFO_PRE_CORRECTION_ACTIVE_ARRAY_SIZE, {0, 0, kWidth, kHeight});
-  m.Set<float>(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {3.2f, 1.8f});
+  m.Set<float>(ANDROID_SENSOR_INFO_PHYSICAL_SIZE, {1.8f, 3.2f});
   m.U8(ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE, ANDROID_SENSOR_INFO_TIMESTAMP_SOURCE_UNKNOWN);
-  m.I32(ANDROID_SENSOR_ORIENTATION, {270});
+  m.I32(ANDROID_SENSOR_ORIENTATION, {0});
   m.U8(ANDROID_STATISTICS_INFO_AVAILABLE_FACE_DETECT_MODES,
        ANDROID_STATISTICS_FACE_DETECT_MODE_OFF);
   m.I32(ANDROID_STATISTICS_INFO_MAX_FACE_COUNT, {0});
@@ -344,19 +344,25 @@ void TestPattern(std::vector<uint8_t>* frame, int count) {
   }
 }
 
-// Nearest neighbour lookup into a kWidth x kHeight source. Android expects a
-// phone's sensor, mounted sideways (ANDROID_SENSOR_ORIENTATION 270), so output
-// frames hold the centre of the scene rotated by 90 degrees.
+// Nearest neighbour lookup into a kWidth x kHeight source. This build's
+// socket frame is portrait and the advertised sensor orientation is 0, so
+// output frames are the largest centred window with the output's aspect,
+// with no rotation (full-bleed portrait, no pillarbox).
 struct Mapper {
   int crop_w, crop_h, x0, y0, w, h;
   Mapper(int width, int height) : w(width), h(height) {
-    crop_w = std::min(kWidth, kHeight * h / w);
-    crop_h = std::min(kHeight, kWidth * w / h);
+    if (kWidth * height > kHeight * width) {
+      crop_h = kHeight;
+      crop_w = kHeight * width / height;
+    } else {
+      crop_w = kWidth;
+      crop_h = kWidth * height / width;
+    }
     x0 = (kWidth - crop_w) / 2;
     y0 = (kHeight - crop_h) / 2;
   }
-  int X(int, int y) const { return x0 + y * crop_w / h; }
-  int Y(int x, int) const { return y0 + (w - 1 - x) * crop_h / w; }
+  int X(int x, int) const { return x0 + x * crop_w / w; }
+  int Y(int, int y) const { return y0 + y * crop_h / h; }
 };
 
 void WriteYuv(const std::vector<uint8_t>& src, int w, int h, const AHardwareBuffer_Planes& planes) {
