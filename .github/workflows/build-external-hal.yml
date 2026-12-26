@@ -1,0 +1,121 @@
+name: Build external camera HAL (arm64)
+
+# 只编 AOSP external camera provider 模块并打包产物，不编整镜像：
+# 产物 android.hardware.camera.provider-V1-external-service + 其 vendor 依赖库 + init rc
+# + VINTF 片段，拿回后注入 redroid 容器 /vendor 即可（见 device/redroid-patches/）。
+on:
+  workflow_dispatch:
+    inputs:
+      android_ref:
+        description: "AOSP manifest ref (android 15)"
+        required: true
+        default: "android-15.0.0_r36"
+
+permissions:
+  contents: read
+
+jobs:
+  build-hal:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Free disk space
+        uses: jlumbroso/free-disk-space@v1.3.1
+        with:
+          tool-cache: false
+          android: true
+          dotnet: true
+          haskell: true
+          large-packages: true
+          docker-images: true
+          swap-storage: true
+
+      - name: Show capacity
+        run: |
+          df -h
+          free -h
+          nproc
+
+      - name: Install build dependencies and repo tool
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq \
+            git-core gnupg flex bison build-essential zip curl \
+            zlib1g-dev libc6-dev libncurses-dev libx11-dev libgl1-mesa-dev \
+            libxml2-utils xsltproc unzip fontconfig python3 rsync ccache
+          mkdir -p "$HOME/bin"
+          curl -s https://storage.googleapis.com/git-repo-downloads/repo -o "$HOME/bin/repo"
+          chmod +x "$HOME/bin/repo"
+          echo "$HOME/bin" >> "$GITHUB_PATH"
+          repo --version
+
+      - name: Sync AOSP (shallow)
+        working-directory: ${{ runner.temp }}
+        run: |
+          mkdir -p aosp && cd aosp
+          repo init --depth=1 --no-clone-bundle \
+            -u https://android.googlesource.com/platform/manifest \
+            -b "${{ inputs.android_ref }}"
+          repo sync -c --no-tags --no-clone-bundle -j8 --fail-fast
+          df -h
+
+      - name: Apply external-camera HAL fixes
+        working-directory: ${{ runner.temp }}
+        run: |
+          bash "$GITHUB_WORKSPACE/device/redroid-patches/apply-camera-hal-fix.sh" "$PWD/aosp"
+
+      - name: Build external camera provider module
+        working-directory: ${{ runner.temp }}/aosp
+        run: |
+          source build/envsetup.sh
+          lunch aosp_arm64-userdebug
+          m android.hardware.camera.provider-V1-external-service -j4
+          df -h
+
+      - name: Collect artifact
+        working-directory: ${{ runner.temp }}/aosp
+        run: |
+          set -euo pipefail
+          ART="$RUNNER_TEMP/external-hal-artifact"
+          mkdir -p "$ART/vendor/bin/hw" "$ART/vendor/lib64" \
+                   "$ART/vendor/etc/init" "$ART/vendor/etc/vintf/manifest" "$ART/meta"
+          BIN=$(find out/target/product -name 'android.hardware.camera.provider-V1-external-service' -path '*/vendor/bin/hw/*' | head -1)
+          [ -n "$BIN" ] || { echo "service binary not found"; find out/target/product -name '*external-service*' | head; exit 1; }
+          echo "BIN=$BIN"
+          cp "$BIN" "$ART/vendor/bin/hw/"
+          readelf -d "$BIN" | grep NEEDED > "$ART/meta/needed.txt" || true
+          cat "$ART/meta/needed.txt"
+          PROD=$(dirname "$(dirname "$(dirname "$(dirname "$BIN")")")")
+          echo "PROD=$PROD"
+          while read -r _ lib; do
+            lib=$(echo "$lib" | tr -d '[]')
+            for d in "$PROD/vendor/lib64" "$PROD/vendor/lib64/hw" out/target/product/*/vendor/lib64; do
+              if [ -f "$d/$lib" ]; then cp "$d/$lib" "$ART/vendor/lib64/"; echo "lib $lib <- $d"; break; fi
+            done
+          done < "$ART/meta/needed.txt"
+          find hardware/interfaces/camera/provider/aidl -name '*.rc' -exec cp {} "$ART/vendor/etc/init/" \;
+          cp "$GITHUB_WORKSPACE/device/redroid-patches/external_camera_config.xml" "$ART/vendor/etc/"
+          cp "$GITHUB_WORKSPACE/device/redroid-patches/media_profiles_V1_0.xml" "$ART/vendor/etc/"
+          cat > "$ART/vendor/etc/vintf/manifest/android.hardware.camera.provider-external.xml" <<'EOF'
+          <manifest version="1.0" type="device">
+              <hal format="aidl">
+                  <name>android.hardware.camera.provider</name>
+                  <version>1</version>
+                  <fqname>ICameraProvider/external/0</fqname>
+              </hal>
+          </manifest>
+          EOF
+          tar -czf "$RUNNER_TEMP/external-hal-arm64.tar.gz" -C "$ART" .
+          ls -lh "$RUNNER_TEMP/external-hal-arm64.tar.gz"
+          sha256sum "$RUNNER_TEMP/external-hal-arm64.tar.gz" | tee "$ART/meta/sha256.txt"
+          find "$ART" -type f | sort
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: external-hal-arm64
+          path: |
+            ${{ runner.temp }}/external-hal-arm64.tar.gz
+          if-no-files-found: error
+          retention-days: 14
