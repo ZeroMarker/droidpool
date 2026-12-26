@@ -53,13 +53,24 @@ jobs:
           repo --version
 
       - name: Sync AOSP (shallow)
+        timeout-minutes: 240
         working-directory: ${{ runner.temp }}
         run: |
           mkdir -p aosp && cd aosp
           repo init --depth=1 --no-clone-bundle \
             -u https://android.googlesource.com/platform/manifest \
             -b "${{ inputs.android_ref }}"
-          repo sync -c --no-tags --no-clone-bundle -j8 --fail-fast
+          # -j8 曾把托管 runner 的内存/网络打满导致失联死亡（run 51886268758，约 1h）。
+          # 降到 -j4 + optimized-fetch，并允许同机内重试续传（repo sync 本身幂等）。
+          for attempt in 1 2 3; do
+            echo "=== sync attempt $attempt $(date -Is) ==="
+            if repo sync -c --no-tags --no-clone-bundle --optimized-fetch -j4; then
+              break
+            fi
+            echo "sync attempt $attempt failed; retrying in 30s"
+            sleep 30
+          done
+          test -d frameworks/av/services/camera || { echo "sync incomplete: frameworks/av missing"; exit 1; }
           df -h
 
       - name: Apply external-camera HAL fixes
